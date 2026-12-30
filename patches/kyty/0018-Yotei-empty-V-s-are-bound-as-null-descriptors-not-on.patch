@@ -1,0 +1,135 @@
+From 677f56119c481f8b60ff0a45c6a76254ae599a35 Mon Sep 17 00:00:00 2001
+From: SAM33D <168982307+SAM33D@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:40:42 +0500
+Subject: [PATCH 18/19] Yotei: empty V#s are bound as null descriptors, not one
+ shared buffer
+
+NativeStorageBuffer (descriptors.cpp) binds every empty V# (address 0 or size 0) to
+the same 16-byte "Kyty.NullBuffer". That buffer is writable and never cleared, so
+what one shader stores through an empty V# another one loads.
+
+Evidence is from issue #18, not from a capture of our own: rakanx085-cmyk (game
+02.002.000, another Kyty fork) found compute shader 442801a34a86b001 copying the
+terrain-snap bit of grass patches from an empty V# (stride 8, 0 records, all 2,284
+captured dispatches). It should load 0 but loaded other shaders' stores, and the
+patches jumped between two heights. In one frame 6 compute shaders write to empty
+V#s and 11 read from them. fyzenon confirmed there that this base binds the shared
+buffer too.
+
+With VK_EXT_robustness2 nullDescriptor (already requested, but not used here) an
+empty V# is now bound as {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE}: loads return 0 and
+stores are dropped. The two EXIT_IF null checks in CommitBindings accept it, and the
+uniform view keeps VK_WHOLE_SIZE. Devices without nullDescriptor keep the shared
+buffer; KYTY_NULL_BUFFER_DESCRIPTOR=0 restores it for A/B runs. The start-up
+robustness log line now shows nullDescriptor.
+
+Both changed .cpp files compile (clang 18, Linux). Not built on Windows and not
+tested in the game.
+---
+ src/graphics/host_gpu/graphicContext.h        |  3 +++
+ .../renderer/pipeline/descriptors.cpp         | 27 ++++++++++++++++---
+ .../presentation/window/vulkanWindow.cpp      |  7 +++--
+ 3 files changed, 32 insertions(+), 5 deletions(-)
+
+diff --git a/src/graphics/host_gpu/graphicContext.h b/src/graphics/host_gpu/graphicContext.h
+index ed299289..055fd313 100644
+--- a/src/graphics/host_gpu/graphicContext.h
++++ b/src/graphics/host_gpu/graphicContext.h
+@@ -102,6 +102,9 @@ struct GraphicContext {
+ 	// made it a hard requirement in fd66f580b; shaders that index storage-buffer arrays
+ 	// non-uniformly need it).
+ 	bool                               storage_buffer_array_non_uniform_indexing_enabled = false;
++	// VK_EXT_robustness2 nullDescriptor: empty V#s are bound as null descriptors
++	// (NativeStorageBuffer).
++	bool                               null_descriptor_enabled               = false;
+ 	// VK_KHR_maintenance8: vkCmdCopyImage between a depth aspect and a compatible color format
+ 	// (D32 <-> R32, D16 <-> R16). KYTY_DIRECT_IMAGE_COPY_M8=0 leaves the extension disabled.
+ 	bool                               maintenance8_enabled                  = false;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 6fd217cc..3227dae7 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -204,6 +204,19 @@ static uint64_t StorageRangeCap(const GraphicContext& graphics) {
+ 	return on ? uint64_t {0x7ffffffc} : std::numeric_limits<uint64_t>::max();
+ }
+ 
++// KYTY_NULL_BUFFER_DESCRIPTOR (default on, 0 = the shared buffer) binds an empty V# as a Vulkan null
++// descriptor when the device has nullDescriptor: loads return 0, stores are dropped and OpArrayLength
++// is 0, as the guest expects of a V# with no records. The shared 16-byte "Kyty.NullBuffer" is
++// writable and never cleared, so what one shader stores through an empty V# another one loads.
++static bool NullBufferDescriptorsEnabled(const GraphicContext& graphics) {
++	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
++	const auto enabled = static_cast<bool>(Common::Once(enabled_once, [] {
++		const auto* value = std::getenv("KYTY_NULL_BUFFER_DESCRIPTOR");
++		return value == nullptr || std::strcmp(value, "0") != 0;
++	}));
++	return enabled && graphics.null_descriptor_enabled;
++}
++
+ static vk::DescriptorBufferInfo
+ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
+                     const ShaderRecompiler::IR::BufferResource& resource, ShaderType stage,
+@@ -215,6 +228,9 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 	using LookupOutcome = BufferLookupStats::Outcome;
+ 	if (address == 0 || size == 0) {
+ 		BufferLookupStats::AddBinding(LookupOutcome::Null, 0);
++		if (NullBufferDescriptorsEnabled(context.GetGraphics())) {
++			return {nullptr, 0, VK_WHOLE_SIZE}; // the only offset and range a null buffer may have
++		}
+ 		return {context.GetBufferCache().GetBuffer(NULL_BUFFER_ID).Handle(), 0, 16};
+ 	}
+ 	const auto& graphics  = context.GetGraphics();
+@@ -2797,7 +2813,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 					case BindingKind::Buffers:
+ 						for (const auto resource: binding.resources) {
+ 							const auto& view = descriptors.buffers.at(resource);
+-							EXIT_IF(view.buffer == nullptr);
++							EXIT_IF(view.buffer == nullptr &&
++							        !NullBufferDescriptorsEnabled(m_context.GetGraphics()));
+ 							m_descriptor_buffers.push_back(view);
+ 						}
+ 						break;
+@@ -2811,8 +2828,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 						        .limits.maxUniformBufferRange);
+ 						for (const auto resource: binding.resources) {
+ 							auto view = descriptors.buffers.at(resource);
+-							EXIT_IF(view.buffer == nullptr);
+-							view.range = std::min(view.range, max_range);
++							EXIT_IF(view.buffer == nullptr &&
++							        !NullBufferDescriptorsEnabled(m_context.GetGraphics()));
++							// A null descriptor keeps VK_WHOLE_SIZE.
++							if (view.buffer != nullptr) {
++								view.range = std::min(view.range, max_range);
++							}
+ 							m_descriptor_buffers.push_back(view);
+ 						}
+ 						break;
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index 7a5413db..f5462c3c 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -1330,6 +1330,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 		robustness2.robustImageAccess2  = supported_robustness2.robustImageAccess2;
+ 		robustness2.nullDescriptor      = supported_robustness2.nullDescriptor;
+ 	}
++	graphics.null_descriptor_enabled =
++	    robustness2_ext_enabled && robustness2.nullDescriptor == VK_TRUE;
+ 
+ 	auto features13 = WindowContext::RequiredVulkan13Features();
+ #if defined(__APPLE__)
+@@ -1343,9 +1345,10 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 	features13.pipelineCreationCacheControl =
+ 	    graphics.pipeline_creation_cache_control_enabled ? VK_TRUE : VK_FALSE;
+ 
+-	LOGF("Vulkan robustness: robustImageAccess=%s robustImageAccess2=%s\n",
++	LOGF("Vulkan robustness: robustImageAccess=%s robustImageAccess2=%s nullDescriptor=%s\n",
+ 	     features13.robustImageAccess == VK_TRUE ? "true" : "false",
+-	     robustness2_ext_enabled && robustness2.robustImageAccess2 == VK_TRUE ? "true" : "false");
++	     robustness2_ext_enabled && robustness2.robustImageAccess2 == VK_TRUE ? "true" : "false",
++	     graphics.null_descriptor_enabled ? "true" : "false");
+ 
+ 	vk::DeviceCreateInfo create_info {};
+ 	vk::PhysicalDeviceMeshShaderFeaturesEXT mesh_features {};
+-- 
+2.43.0
+

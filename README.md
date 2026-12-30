@@ -89,6 +89,8 @@ The patches apply in order on public commits: AnyPS5 `319621ba2e` and KytyPS5 `7
 - **Kyty: F6 and the mouse touchpad** — while the host owns the window input, F6 switches the mouse to the touchpad and the contacts reach the game through the pad relay (patch 0013).
 - **Kyty: test-build logging** — stderr log of the mouse touchpad contact points and mode changes (patch 0014), and a touchpad sample log of the input relay (patch 0015).
 - **Kyty: upload inside the memory tracker callback** — `UploadCopies` no longer waits for the staging ring while the tracker's upload callback runs; a full ring uses the temporary buffer below it (patch 0016).
+- **Kyty: empty buffers** — an empty V# is bound as a Vulkan null descriptor, not as one writable 16-byte buffer that all shaders share; `KYTY_NULL_BUFFER_DESCRIPTOR=0` restores the old binding (patch 0018). The shared buffer is cleared when it is created (patch 0019).
+- **Kyty's tuned settings, opt-in** — `YOTEI_KYTY_PRESET=1` makes `run.cmd` apply Kyty's own `tools/u59-preset.json` first. Not measured in Yōtei yet, so it is off by default. Without it the log names the checked settings that are not set (patch 0020).
 
 ## How it works
 

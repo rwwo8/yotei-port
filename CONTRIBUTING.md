@@ -57,6 +57,7 @@ run\run.cmd
 ```
 
 - `setup` downloads AnyPS5 and Kyty at the exact commits we use and applies everything in `patches/`.
+- After a `git pull`, `update` applies the patches your `upstream\` folders do not have yet. It never touches your own commits. Then run `build` and `game` again.
 - `build` compiles both. After a change, `build kyty` or `build anyps5` compiles only that one; run `game` again to copy the result into `run\`.
 - `game` needs a **decrypted** dump of PPSA26344, version 02.002.000: the folder that holds `eboot.bin`. It only reads the dump.
 

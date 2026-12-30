@@ -1,0 +1,79 @@
+From 6aaa30428aeb12672c0cc459755fd06cd3d1163e Mon Sep 17 00:00:00 2001
+From: SAM33D <168982307+SAM33D@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:00:58 +0500
+Subject: [PATCH] Yotei: the bridge logs which settings of Kyty's tuned preset
+ are not set
+
+kyty_emulator warns at start-up when tools/u59-preset.json did not reach it
+(emulator.cpp, U59Preset::StartupWarnings). kyty_gpu.dll does not run emulator.cpp,
+so a run without the preset said nothing. RendererThread now checks the same
+MarkerKeys() and logs one line with the names that are not set. With the settings of
+run.cmd that is 10 of 12. One line at start-up, nothing in the frame loop.
+
+StartupWarnings itself is not used: its text for a partial preset says the file
+"looks old or edited", which is wrong here.
+
+kytyGpuBridge.cpp is Windows-only code. See the pull request for what was tested.
+---
+ src/hybrid/kytyGpuBridge.cpp | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 4b254514..964003f7 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -21,6 +21,7 @@
+ #include "common/profiler.h"
+ #include "common/subsystems.h"
+ #include "common/threads.h"
++#include "common/u59Preset.h"
+ #include "graphics/presentation/window.h"
+ #include "graphics/presentation/videoOut.h"
+ #include "kernel/eventQueue.h"
+@@ -45,6 +46,7 @@
+ #include <cstring>
+ #include <mutex>
+ #include <set>
++#include <string>
+ #include <thread>
+ 
+ #if defined(_WIN32)
+@@ -511,6 +513,27 @@ uint32_t EnvironmentSize(const char* name, uint32_t fallback) {
+ 	return value > 0 && value <= 7680 ? static_cast<uint32_t>(value) : fallback;
+ }
+ 
++// kyty_emulator warns at start-up when u59-preset.json did not reach it (emulator.cpp); the bridge
++// does not run that code, so it says so itself.
++void LogMissingPresetSettings() {
++	std::string missing;
++	size_t      count = 0;
++	for (const auto key: Common::U59Preset::MarkerKeys()) {
++		const char* value = std::getenv(std::string(key).c_str());
++		if (value == nullptr || value[0] == '\0') {
++			missing += count == 0 ? "" : ", ";
++			missing += key;
++			count++;
++		}
++	}
++	if (count != 0) {
++		Log(1,
++		    "settings: %zu of the %zu checked settings of Kyty's tuned preset (u59-preset.json) are not set; "
++		    "the built-in defaults can be slower and use more video memory: %s",
++		    count, Common::U59Preset::MarkerKeys().size(), missing.c_str());
++	}
++}
++
+ void RendererThread() {
+ 	Common::InitializeThreads();
+ 	{
+@@ -527,6 +550,7 @@ void RendererThread() {
+ 		subsystems.Initialize<Config::Lifecycle>();
+ 		Config::Load(options);
+ 		subsystems.Initialize<Log::Lifecycle>();
++		LogMissingPresetSettings();
+ 		subsystems.Initialize<Loader::Timer::Lifecycle>();
+ 		subsystems.Initialize<Libs::LibKernel::PthreadLifecycle>();
+ 		subsystems.Initialize<Profiler::Lifecycle>();
+-- 
+2.43.0
+

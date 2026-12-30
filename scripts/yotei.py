@@ -1,6 +1,7 @@
 """Set up, build and assemble the Yotei port on Windows.
 
   python scripts/yotei.py setup          clone AnyPS5 and Kyty at the base commits, apply patches/
+  python scripts/yotei.py update         after git pull: apply the patches upstream\\ does not have yet
   python scripts/yotei.py build          build both (anyps5 or kyty after it builds only that one)
   python scripts/yotei.py game <dump>    make run\\ from your own decrypted dump (the dump is only read)
 
@@ -8,6 +9,7 @@ Then start run\\run.cmd. Tools are taken from PATH, or from toolchain\\{llvm,min
 toolchain\\ninja. YOTEI_VCVARS names vcvars64.bat if Visual Studio is not where vswhere finds it.
 The run folder layout and forwarder shims follow AstroHybrid's make_run_hybrid.py (GPL-2.0).
 """
+import json
 import os
 import pathlib
 import re
@@ -65,17 +67,73 @@ def tool(name):
     return pathlib.Path(found)
 
 
+def upstream_git(name):
+    return ("git", "-C", UP / name, "-c", "user.name=yotei", "-c", "user.email=yotei@localhost")
+
+
+def patch_files(name):
+    return sorted((ROOT / "patches" / name).glob("*.patch"))
+
+
+def apply_patches(name, patches):
+    """git am, undone as a whole if one patch does not apply."""
+    try:
+        run(*upstream_git(name), "am", "-q", *patches)
+    except subprocess.CalledProcessError:
+        subprocess.run([str(c) for c in (*upstream_git(name), "am", "--abort")])
+        sys.exit(f"a patch in patches\\{name} does not apply to {UP / name}: nothing was changed there")
+
+
 def setup():
     for name, (url, base) in SOURCES.items():
         source = UP / name
         if source.exists():
-            print(f"{source} exists: left as it is")
+            print(f"{source} exists: left as it is (`python scripts/yotei.py update` adds new patches)")
             continue
         run("git", "clone", "--filter=blob:none", "--no-checkout", url, source)
-        git = ("git", "-C", source, "-c", "user.name=yotei", "-c", "user.email=yotei@localhost")
+        git = upstream_git(name)
         run(*git, "checkout", "-q", "-b", "yotei", base)
         run(*git, "submodule", "update", "--init", "--recursive", "--jobs", "8")
-        run(*git, "am", "-q", *sorted((ROOT / "patches" / name).glob("*.patch")))
+        apply_patches(name, patch_files(name))
+
+
+def update():
+    """Apply the patches that came with a git pull.
+
+    A patch and the commit made from it have the same `git patch-id`, whatever their number or hash. The commits
+    on top of the base must be the first patches of patches/, in order; then only the rest is applied. Anything
+    else (own commits, a patch that was changed or put in between) is reported and left alone.
+    """
+    def git_output(name, *command, data=None):
+        return subprocess.run([str(c) for c in ("git", "-C", UP / name, *command)], input=data, stdout=subprocess.PIPE, check=True).stdout
+
+    def patch_id(name, diff):
+        return git_output(name, "patch-id", "--stable", data=diff).split()[:1]
+
+    problems = []
+    for name, (_, base) in SOURCES.items():
+        source = UP / name
+        if not source.is_dir():
+            sys.exit(f"{source} not found: run `python scripts/yotei.py setup` first")
+        if git_output(name, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=dirty").strip():
+            problems.append(f"{source} has changes that are not committed: commit or undo them first")
+            continue
+        if subprocess.run([str(c) for c in ("git", "-C", source, "merge-base", "--is-ancestor", base, "HEAD")]).returncode:
+            problems.append(f"{source} is not built on {base}: move it away and run setup again")
+            continue
+        commits = git_output(name, "rev-list", "--reverse", f"{base}..HEAD").decode().split()
+        have = [patch_id(name, git_output(name, "diff-tree", "-p", "-M", commit)) for commit in commits]
+        patches = patch_files(name)
+        if have != [patch_id(name, patch.read_bytes()) for patch in patches[:len(have)]]:
+            problems.append(f"{source} has commits that are not the first patches of patches\\{name}: save your own with"
+                            " git format-patch, move the folder away and run setup again")
+            continue
+        missing = patches[len(have):]
+        if missing:
+            apply_patches(name, missing)
+        print(f"{name}: {len(missing)} new, {len(patches)} applied")
+    if problems:
+        sys.exit("\n".join(problems))
 
 
 def vcvars():
@@ -145,6 +203,17 @@ def build_shim(library, nids):
         f"/OUT:{RUN / 'libs' / library}", f"/IMPLIB:{work / (library + '.lib')}", obj)
 
 
+def kyty_preset():
+    """Write run\\kyty-preset.cmd from Kyty's tools/u59-preset.json: run.cmd applies it when YOTEI_KYTY_PRESET=1."""
+    settings = json.loads((UP / "kyty/tools/u59-preset.json").read_text(encoding="utf-8"))
+    for name, value in settings.items():
+        if not re.fullmatch(r"(KYTY|TRACY)_[A-Z0-9_]+", name) or not re.fullmatch(r"[A-Za-z0-9_.,:+-]*", value):
+            sys.exit(f"u59-preset.json: unexpected setting {name}={value}")
+    lines = ["@echo off", "rem Made from Kyty's tools/u59-preset.json by scripts/yotei.py game."]
+    lines += [f'set "{name}={value}"' for name, value in settings.items()] + ["echo Kyty preset applied: %d settings" % len(settings)]
+    (RUN / "kyty-preset.cmd").write_text("\n".join(lines) + "\n", encoding="ascii", newline="\r\n")
+
+
 def entitlements_note():
     """Warn when the add-on entitlement file is missing.
 
@@ -194,6 +263,7 @@ def game(dump):
     for library in SHIMS:
         build_shim(library, [nid for nid, owner in nids if owner == library])
     shutil.copyfile(ROOT / "scripts/run.cmd", RUN / "run.cmd")
+    kyty_preset()
     run("icacls", exe, "/setintegritylevel", "low", "/q")
     entitlements_note()
     print(f"ready: {RUN / 'run.cmd'}")
@@ -203,6 +273,8 @@ if __name__ == "__main__":
     match sys.argv[1:]:
         case ["setup"]:
             setup()
+        case ["update"]:
+            update()
         case ["build"]:
             build_anyps5()
             build_kyty()

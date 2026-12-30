@@ -6,6 +6,7 @@ Thank you. Everyone whose work is merged is listed here: code, reverse engineeri
 |---|---|
 | [@rwwo8](https://github.com/rwwo8) | Project owner |
 | [@fyzenon](https://github.com/fyzenon) | Build script fixes, docs and test tooling (F6 + mouse touchpad) |
+| [@SAM33D](https://github.com/SAM33D) | Null descriptors for empty buffers, `update` command, opt-in Kyty settings |
 
 Add yourself in your pull request, with the name or link you want shown. If you helped without a pull request (a test report, a finding), we add you.
 

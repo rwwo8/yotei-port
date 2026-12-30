@@ -1,0 +1,36 @@
+From c7c63df97a9df7d421b4ce3c7998552ebb12461f Mon Sep 17 00:00:00 2001
+From: SAM33D <168982307+SAM33D@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:51:06 +0500
+Subject: [PATCH 19/19] Yotei: clear the shared null buffer when it is created
+
+"Kyty.NullBuffer" (BufferCache constructor) is device-local memory that nothing ever
+initializes, and new device memory can hold anything. Vertex slots without data are
+bound to it (renderDraw.cpp, size == 0), and so are empty V#s on devices without
+nullDescriptor or with KYTY_NULL_BUFFER_DESCRIPTOR=0. The constructor already clears
+the BDA page table and the fault buffer in the same command buffer; it now clears
+these 16 bytes too. One fill at start-up, nothing in the frame loop.
+
+Found by reading the code while working on the null descriptor patch; no visible
+fault in the game is tied to it. bufferCache.cpp compiles (clang 18, Linux, with a
+stand-in for the Windows-only intrin.h). Not
+built on Windows and not tested in the game.
+---
+ src/graphics/host_gpu/renderer/cache/bufferCache.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 86012be4..e036d98a 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -1553,6 +1553,8 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+ 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
+ 	EXIT_IF(null_id != NULL_BUFFER_ID);
+ 	SetVulkanObjectNameF(m_graphics.device, GetBuffer(null_id).Handle(), "Kyty.NullBuffer");
++	// Vertex slots without data read it (renderDraw.cpp), and new device memory holds anything.
++	GetBuffer(null_id).Fill(0, 16, 0);
+ 	if (SideReadbackEnabled()) {
+ 		// Eager copies reuse the side-readback registry, so they need it.
+ 		const bool eager = EagerReadbackEnabled();
+-- 
+2.43.0
+
